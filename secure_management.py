@@ -55,11 +55,21 @@ if not ssl.create_default_context().get_ca_certs() and os.path.isfile("/etc/ssl/
 
 # True when the server is open to other people (hosted). Lookups are then allowed for visitors.
 PUBLIC = HOST != "127.0.0.1"
+# Operator rights without a password for this computer: off unless asked for, because a proxy
+# on the same machine makes every visitor look local. Never set this on a shared or hosted server.
+LOCAL_OPERATOR = os.environ.get("LOCAL_OPERATOR") == "1"
+# Only a proxy that adds X-Forwarded-For itself (Render does) may tell us the visitor's address.
+BEHIND_PROXY = os.environ.get("TRUST_PROXY") == "1" or "RENDER" in os.environ
+CACHE_LIMIT = 5000
+DUPLICATE_WINDOW = 30 * 60
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 STALE_AFTER = 3 * 3600
 PRIORITIES = ("Critical", "High", "Medium", "Low")
 RESOURCE_TYPES = ("Ambulance", "Rescue Team", "Generator", "Traffic Support")
 STATUSES = ("Pending", "Dispatched", "In-Transit", "Resolved")
+NEXT_STATUS = {"Pending": ("Dispatched", "Resolved"), "Dispatched": ("In-Transit", "Resolved", "Pending"),
+               "In-Transit": ("Resolved",), "Resolved": ()}
+request_lock = threading.Lock()
 sse_lock = threading.Lock()
 sse_clients = []
 recent_hits, hits_lock = {}, threading.Lock()
@@ -102,6 +112,12 @@ def init_database():
     conn.execute(f"CREATE TABLE IF NOT EXISTS login_history (id {key}, username TEXT, role TEXT, logged_in_at TEXT)")
     # Only a one-way fingerprint of each login session, so one login is saved once and stays deleted.
     conn.execute("CREATE TABLE IF NOT EXISTS login_sessions_seen (fingerprint TEXT PRIMARY KEY)")
+    # Older databases: add columns that are missing, keeping the saved requests.
+    for column in ("pincode", "client_id"):
+        if DATABASE_URL:
+            conn.execute(f"ALTER TABLE emergencies ADD COLUMN IF NOT EXISTS {column} TEXT")
+        elif column not in [r["name"] for r in conn.execute("PRAGMA table_info(emergencies)")]:
+            conn.execute(f"ALTER TABLE emergencies ADD COLUMN {column} TEXT")
     conn.commit()
     conn.close()
 
@@ -156,6 +172,8 @@ def calculate_priority(body: dict):
         10.0
     )
     priority_score = max(min(round(p_score, 1), 99.5), 20.0)
+    if severity_score == 75.0:  # power or road failure is never "Low"
+        priority_score = max(priority_score, 50.0)
     if is_life_threatening == 1.0:  # a life at risk is always Critical, even for one person
         priority_score = max(priority_score, 88.0)
 
@@ -167,7 +185,7 @@ def calculate_priority(body: dict):
         allocated_resource = "Generator" if "substation" in hazard or "power" in hazard else "Rescue Team"
     elif priority_score >= 50.0:
         priority = "Medium"
-        allocated_resource = "Traffic Support"
+        allocated_resource = "Generator" if "substation" in hazard or "power" in hazard else "Traffic Support"
     else:
         priority = "Low"
         allocated_resource = "Standby Patrol"
@@ -177,6 +195,14 @@ def calculate_priority(body: dict):
         "priority": priority,
         "allocated_resource": allocated_resource
     }
+
+
+def can_save(path, prefix=""):
+    """Visitors choose the coordinates, so the number of cache files is limited."""
+    if os.path.exists(path):
+        return True
+    folder = os.path.dirname(path)
+    return not os.path.isdir(folder) or sum(n.startswith(prefix) for n in os.listdir(folder)) < CACHE_LIMIT
 
 
 def rain_forecast(pin, lat, lng, may_fetch):
@@ -260,9 +286,10 @@ def live_weather(lat, lng, may_fetch):
                                         "&forecast_days=7&timezone=Asia%%2FKolkata" % (lat, lng, fields, fields), timeout=6) as res:
                 data = json.load(res)
             out = reading(data["current"], "live", data["current"]["time"])
-            os.makedirs(RAIN_DIR, exist_ok=True)
-            with open(saved, "w") as f:
-                json.dump(data, f)
+            if can_save(saved, "live_"):
+                os.makedirs(RAIN_DIR, exist_ok=True)
+                with open(saved, "w") as f:
+                    json.dump(data, f)
             return out
         except (OSError, ValueError, KeyError) as error:
             print("  [!] Live weather not fetched:", error)
@@ -301,6 +328,8 @@ def nearby_hospitals(lat, lng, may_fetch):
                               "phone": tags.get("phone") or tags.get("contact:phone") or "",
                               "km": round(km_between(lat, lng, point["lat"], point["lon"]), 1)})
             items = sorted(items, key=lambda h: h["km"])[:12]
+            if items and not can_save(saved):
+                return {"source": "OpenStreetMap", "items": items}
             if items:
                 os.makedirs(HOSPITAL_DIR, exist_ok=True)
                 with open(saved, "w", encoding="utf-8") as f:
@@ -462,6 +491,9 @@ def real_data(pin, may_fetch):
         json.dump(d, f)
     return d
 
+pins_gzip = None
+
+
 def broadcast_sse(event_name: str, data: dict):
     with sse_lock:
         dead_clients = []
@@ -483,6 +515,14 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        if BEHIND_PROXY:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        super().end_headers()
+
     def send_json(self, status_code: int, data):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
@@ -497,7 +537,7 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
 
     def is_operator(self) -> bool:
         user = portal.session_user(self)
-        if self.is_local() or (user and user["role"] == "admin"):
+        if (LOCAL_OPERATOR and self.is_local()) or (user and user["role"] == "admin"):
             return True
         expected = "Basic " + base64.b64encode(("admin:" + ADMIN_PASSWORD).encode()).decode()
         given = self.headers.get("Authorization", "")
@@ -546,6 +586,10 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
                 conn.execute("DELETE FROM login_history")
             elif target.isdigit():
                 conn.execute("DELETE FROM login_history WHERE id = ?", (int(target),))
+            if target == "all" or target.isdigit():
+                user = portal.session_user(self)
+                add_audit(conn.cursor(), {"sub": str((user or {}).get("sub") or "admin"), "role": "ADMIN"},
+                          "LOGIN_HISTORY_DELETE", "login_history", target)
             conn.commit()
             conn.close()
             return self.send_page(303, "", [("Location", "/admin/logins")])
@@ -569,7 +613,9 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
 
     def too_many(self) -> bool:
         """60 lookups a minute per visitor, to protect the free services this site depends on."""
-        who = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1].strip()
+        who = self.client_address[0]
+        if BEHIND_PROXY:
+            who = self.headers.get("X-Forwarded-For", who).split(",")[-1].strip()
         with hits_lock:
             now = time.time()
             if len(recent_hits) > 5000:
@@ -695,7 +741,17 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             return self.send_json(200, nearby_hospitals(lat, lng, may_fetch))
 
         if path == "/api/pins":
-            return self.send_json(200, PINS)
+            if "gzip" not in self.headers.get("Accept-Encoding", ""):
+                return self.send_json(200, PINS)
+            global pins_gzip
+            pins_gzip = pins_gzip or gzip.compress(json.dumps(PINS).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(pins_gzip)))
+            self.end_headers()
+            return self.wfile.write(pins_gzip)
 
         if path.startswith("/api/pin/"):
             report = pin_report(path.rsplit("/", 1)[1], may_fetch)
@@ -752,26 +808,48 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             waiting = int(body.get("waitingMinutes") or 0)
             if not (loc_name and caller and hazard and 1 <= people <= 500 and 0 <= waiting <= 10000):
                 return self.send_json(400, {"error": "Enter the place, your name, the problem and 1 to 500 people"})
+            pincode = str(body.get("pincode") or "")[:6]
+            client_id = str(body.get("clientId") or "")[:64]
+            # The area risk comes from the server's own saved data, never from the visitor.
+            area = real_data(pincode, False)
             calc = calculate_priority({"hazardType": hazard, "peopleAffected": people, "waitingMinutes": waiting or 1,
-                                       "locationRisk": body.get("locationRisk") or 50})
+                                       "locationRisk": area["score"] if area else 50})
             created_at = utc_now()
+            since = (datetime.datetime.now(datetime.timezone.utc)
+                     - datetime.timedelta(seconds=DUPLICATE_WINDOW)).isoformat().replace("+00:00", "Z")
 
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute("""
-            INSERT INTO emergencies (request_code, location_name, caller, hazard_type, priority, priority_score,
-                                     allocated_resource, resource_details, status, people_affected, waiting_minutes,
-                                     is_overridden, authority_decision, authority_notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
-            ("", loc_name, caller, hazard, calc["priority"], calc["priority_score"],
-             calc["allocated_resource"], "Not yet assigned", "Pending", people, waiting,
-             0, None, None, created_at))
-            new_id = c.fetchone()["id"]
-            c.execute("UPDATE emergencies SET pincode = ? WHERE id = ?", (str(body.get("pincode") or "")[:6], new_id))
-            req_code = f"REQ-{new_id}"
-            c.execute("UPDATE emergencies SET request_code = ? WHERE id = ?", (req_code, new_id))
-            conn.commit()
-            conn.close()
+            with request_lock:
+                conn = get_db_connection()
+                c = conn.cursor()
+                old = None
+                if client_id:  # the same saved draft sent again
+                    c.execute("SELECT * FROM emergencies WHERE client_id = ?", (client_id,))
+                    old = c.fetchone()
+                if not old:  # the same report typed again
+                    c.execute("SELECT * FROM emergencies WHERE status <> 'Resolved' AND created_at >= ? "
+                              "AND pincode = ? AND hazard_type = ? AND people_affected = ?",
+                              (since, pincode, hazard, people))
+                    old = next((r for r in c.fetchall() if r["caller"].casefold() == caller.casefold()
+                                and r["location_name"].casefold() == loc_name.casefold()), None)
+                if old:
+                    conn.close()
+                    return self.send_json(200, {"duplicate": True, "requestCode": old["request_code"],
+                                                "priority": old["priority"], "status": old["status"]})
+                c.execute("""
+                INSERT INTO emergencies (request_code, location_name, caller, hazard_type, priority, priority_score,
+                                         allocated_resource, resource_details, status, people_affected, waiting_minutes,
+                                         is_overridden, authority_decision, authority_notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                ("", loc_name, caller, hazard, calc["priority"], calc["priority_score"],
+                 calc["allocated_resource"], "Not yet assigned", "Pending", people, waiting,
+                 0, None, None, created_at))
+                new_id = c.fetchone()["id"]
+                c.execute("UPDATE emergencies SET pincode = ? WHERE id = ?", (pincode, new_id))
+                c.execute("UPDATE emergencies SET client_id = ? WHERE id = ?", (client_id, new_id))
+                req_code = f"REQ-{new_id}"
+                c.execute("UPDATE emergencies SET request_code = ? WHERE id = ?", (req_code, new_id))
+                conn.commit()
+                conn.close()
 
             new_req = {
                 "id": new_id,
@@ -795,7 +873,9 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             em_id = int(path.replace("/api/emergencies/", "").replace("/override", ""))
             new_priority = body.get("newPriority")
             new_resource = body.get("newResource")
-            reason = str(body.get("reason") or "Authority operational adjustment")[:300]
+            reason = str(body.get("reason") or "").strip()[:300]
+            if not reason:
+                return self.send_json(400, {"error": "Give a reason for the change"})
             if new_priority and new_priority not in PRIORITIES:
                 return self.send_json(400, {"error": "Unknown priority"})
             if new_resource and new_resource not in RESOURCE_TYPES:
@@ -847,11 +927,23 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "Unknown status"})
             conn = get_db_connection()
             c = conn.cursor()
-            c.execute("UPDATE emergencies SET status = ? WHERE id = ?", (new_status, em_id))
-            if c.rowcount == 0:
+            c.execute("SELECT * FROM emergencies WHERE id = ?", (em_id,))
+            em = c.fetchone()
+            if not em:
                 conn.close()
                 return self.send_json(404, {"error": "Emergency not found"})
-            add_audit(c, self.current_user(), "STATUS_CHANGE", f"Emergency:{em_id}", new_status)
+            old_status = em["status"]
+            if new_status not in NEXT_STATUS.get(old_status, ()):
+                conn.close()
+                return self.send_json(409, {"error": f"A {old_status} request cannot be changed to {new_status}"})
+            c.execute("UPDATE emergencies SET status = ? WHERE id = ? AND status = ?", (new_status, em_id, old_status))
+            if c.rowcount == 0:
+                conn.close()
+                return self.send_json(409, {"error": "Someone else changed this request. Refresh and try again."})
+            user = self.current_user()
+            c.execute("INSERT INTO audit_logs (timestamp, user_email, role, action, target, old_value, new_value, reason) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (utc_now(), user["sub"], user["role"], "STATUS_CHANGE",
+                                                          f"Emergency:{em['request_code']}", old_status, new_status, ""))
             conn.commit()
             c.execute("SELECT * FROM emergencies WHERE id = ?", (em_id,))
             updated = dict(c.fetchone())
@@ -895,7 +987,8 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
         if name not in ASSETS:
             return self.send_json(404, {"error": "Not Found"})
         content = ASSETS[name].encode("utf-8")
-        mime = {"html": "text/html", "css": "text/css", "js": "application/javascript"}[name.rsplit(".", 1)[1]]
+        mime = {"html": "text/html", "css": "text/css", "js": "application/javascript",
+                "svg": "image/svg+xml", "webmanifest": "application/manifest+json"}[name.rsplit(".", 1)[1]]
         self.send_response(200)
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
@@ -934,6 +1027,8 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Secure Management - Flood Safety</title>
   
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#050811">
   <link rel="stylesheet" href="css/vendor.css">
   <script src="js/vendor.js"></script>
 
@@ -998,6 +1093,8 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
       An independent project, not an official warning service. In an emergency call 112.
     </footer>
   </div>
+
+  <div id="offline-banner" role="status" class="hidden" style="background:#78350f;color:#fff;padding:8px 16px;text-align:center;font-size:13px"></div>
 
   <!-- ========================================================================= -->
   <!-- 2. TOP HEADER & HUD BAR                                                  -->
@@ -1229,7 +1326,8 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
           <select id="help-type" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white"><option>Person trapped by water</option><option>ICU / oxygen patient</option><option>Child or drowning risk</option><option>Building collapse</option><option>Power substation failure</option><option>Road cut off</option></select>
           <input id="help-people" type="number" required min="1" max="500" value="1" aria-label="People affected" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
           <button class="px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-lg font-bold">Submit request</button>
-          <p id="help-result" class="text-emerald-400"></p>
+          <p id="help-result" class="text-emerald-400" role="status"></p>
+          <div id="outbox" class="space-y-2"></div>
         </form>
       </div>
     </div>
@@ -1566,19 +1664,26 @@ ASSETS['js/app.js'] = r'''(() => {
 
   // Requests and reports are for the person running the server. Visitors get the public lookups.
   const local = ['localhost', '127.0.0.1'].includes(location.hostname);
-  let operator = local;
+  let operator = false; // only the server decides, through /api/me
   let pinData = null, pins = null, map = null, layer = null, pinMark = null, siren = false, overrideId = null, started = false;
 
   const text = (id, v) => { if ($(id)) $(id).textContent = v; };
   const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
 
-  async function api(path, method = 'GET', body) {
+  function banner(message) { text('offline-banner', message); show('offline-banner', !!message); }
+
+  async function api(path, method = 'GET', body, quiet = false) {
     let res;
     try {
       res = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
-    } catch (e) { alert('Cannot reach the server.'); throw e; }
+    } catch (e) { if (!quiet) alert('Cannot reach the server.'); throw e; }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) { alert(data.error || 'Request failed'); throw new Error(data.error || res.status); }
+    if (!res.ok) { if (!quiet) alert(data.error || 'Request failed'); throw new Error(data.error || res.status); }
+    if (res.headers.get('X-From-Cache')) {
+      data.cached = true;
+      if (data.loading) data.loading = false;
+      banner('OFFLINE: showing SAVED data, which may be old. In danger, call 112.');
+    }
     return data;
   }
 
@@ -1591,7 +1696,7 @@ ASSETS['js/app.js'] = r'''(() => {
   async function start() {
     if (started) return;
     started = true;
-    try { operator = (await api('/api/me')).operator; } catch (e) {}
+    try { operator = (await api('/api/me', 'GET', undefined, true)).operator; } catch (e) {}
     text('user-role-badge', operator ? 'OPERATOR' : 'PUBLIC');
     text('user-name-display', local ? 'This computer' : operator ? 'Logged in' : 'Visitor');
     document.querySelectorAll('.operator-only').forEach((el) => el.classList.toggle('hidden', !operator));
@@ -1650,7 +1755,7 @@ ASSETS['js/app.js'] = r'''(() => {
   async function loadRain() {
     let d;
     try {
-      d = await api('/api/rainmap');
+      d = await api('/api/rainmap', 'GET', undefined, true);
     } catch (error) {
       text('rain-note', 'Could not update the rain risk. Any circles shown are old. This does not mean there is no risk.');
       return;
@@ -1687,7 +1792,8 @@ ASSETS['js/app.js'] = r'''(() => {
     const w = await api(`/api/live?lat=${pinData.coords[0]}&lng=${pinData.coords[1]}`);
     if (mine !== liveRequest) return;
     if (w.temp === undefined) { box.innerHTML = '<span class="text-amber-400">Weather is unavailable right now.</span>'; return; }
-    box.innerHTML = `<div class="${w.mode === 'live' ? 'text-emerald-400' : 'text-amber-400'} font-bold">${w.mode === 'live' ? '● LIVE' : 'OFFLINE • saved forecast'}</div>
+    if (w.cached) w.mode = 'saved';
+    box.innerHTML = `<div class="${w.mode === 'live' ? 'text-emerald-400' : 'text-amber-400'} font-bold">${w.mode === 'live' ? '● LIVE' : w.cached ? 'OFFLINE • saved reading' : 'OFFLINE • saved forecast'}</div>
       <div><b class="text-2xl text-white">${w.temp}°C</b> feels ${w.feels}°C</div>
       <div class="text-slate-400">Humidity ${w.humidity}% • Wind ${w.wind} km/h • Rain ${w.rain} mm</div>
       <div class="text-slate-500">As of ${esc(w.time.replace('T', ' '))} IST • Open-Meteo.com</div>`;
@@ -1770,8 +1876,8 @@ ASSETS['js/app.js'] = r'''(() => {
       `<div class="flex justify-between"><b class="text-white">${esc(e.requestCode)} • ${esc(e.locationName)}</b><b>${esc(e.priority)} (${e.priorityScore})</b></div>
        <div>${esc(e.hazardType)} • ${e.peopleAffected} people • ${esc(e.caller)}</div>
        <div>Suggested: ${esc(e.allocatedResource)} • Status: ${esc(e.status)}${e.isOverridden ? ' • <span class="text-amber-400">Changed by operator</span>' : ''}</div>
-       <div class="flex gap-2">${['Dispatched', 'In-Transit', 'Resolved'].map((s) => btn(`data-status="${s}" data-id="${e.id}"`, s)).join('')}
-       ${btn(`data-override="${e.id}" data-code="${esc(e.requestCode)}" data-loc="${esc(e.locationName)}" data-priority="${esc(e.priority)}"`, 'Change priority')}</div>`)).join('')
+       <div class="flex gap-2">${({ Pending: ['Dispatched', 'Resolved'], Dispatched: ['In-Transit', 'Resolved', 'Pending'], 'In-Transit': ['Resolved'] }[e.status] || []).map((s) => btn(`data-status="${s}" data-id="${e.id}"`, s)).join('')}
+       ${btn(`data-override="${e.id}" data-code="${esc(e.requestCode)}" data-loc="${esc(e.locationName)}" data-priority="${esc(e.priority)}" data-resource="${esc(e.allocatedResource)}"`, 'Change priority')}</div>`)).join('')
       : card('No help requests yet.');
   }
 
@@ -1815,7 +1921,7 @@ ASSETS['js/app.js'] = r'''(() => {
   document.querySelector('main').addEventListener('click', async (ev) => {
     const d = ev.target.closest('button')?.dataset; if (!d) return;
     if (d.status) { await api(`/api/emergencies/${d.id}/status`, 'PATCH', { status: d.status }); operatorData(); }
-    if (d.override) { overrideId = d.override; text('override-target-code', d.code); text('override-target-loc', d.loc); text('override-ai-rec', `Priority: ${d.priority}`); $('override-priority-select').value = d.priority; show('manual-override-modal'); }
+    if (d.override) { overrideId = d.override; text('override-target-code', d.code); text('override-target-loc', d.loc); text('override-ai-rec', `Priority: ${d.priority}`); $('override-priority-select').value = d.priority; $('override-resource-select').value = d.resource; $('override-reason-input').value = ''; show('manual-override-modal'); }
   });
 
   const kitBoxes = [...document.querySelectorAll('.kit-item')];
@@ -1828,18 +1934,94 @@ ASSETS['js/app.js'] = r'''(() => {
   });
   kitCount();
 
+  // Offline outbox. A request stays on this phone until the server confirms it has saved it.
+  const memory = new Map(); // used only if the browser refuses IndexedDB
+  const database = new Promise((resolve) => {
+    try {
+      const open = indexedDB.open('secure-management', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('outbox', { keyPath: 'clientId' });
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+  async function outbox(action, value) {
+    const db = await database;
+    if (!db) {
+      if (action === 'put') memory.set(value.clientId, value);
+      if (action === 'delete') memory.delete(value);
+      return [...memory.values()];
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('outbox', action === 'getAll' ? 'readonly' : 'readwrite');
+      const request = tx.objectStore('outbox')[action](value);
+      tx.oncomplete = () => resolve(request.result);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  function helpMessage(message, sent) {
+    text('help-result', message);
+    $('help-result').style.color = sent ? '' : '#fbbf24';
+  }
+
+  async function showOutbox() {
+    const waiting = await outbox('getAll');
+    $('outbox').innerHTML = waiting.map((r) => {
+      const sms = encodeURIComponent(`HELP: ${r.hazardType}. ${r.peopleAffected} people. ${r.locationName}. Name: ${r.caller}`);
+      return card(`<b style="color:#fbbf24">SAVED LOCALLY — NOT SENT</b><div>${esc(r.hazardType)} • ${esc(r.locationName)}</div>
+        <a class="underline text-red-400" href="tel:112">Call 112</a> • <a class="underline text-cyan-300" href="sms:?body=${sms}">Write an SMS (choose who to send it to)</a>`);
+    }).join('');
+  }
+
+  let sending = false;
+  async function sendOutbox() {
+    if (sending) return;
+    sending = true;
+    try {
+      for (const r of await outbox('getAll')) {
+        const { savedAt, ...body } = r;
+        body.waitingMinutes = Math.min(10000, Math.floor((Date.now() - savedAt) / 60000));
+        let res, data;
+        try {
+          res = await fetch('/api/emergencies', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          data = await res.json();
+        } catch (e) { helpMessage('SAVED LOCALLY — NOT SENT. It will be tried again while this page is open. Call 112 if in danger.', false); break; }
+        if (res.ok && data.requestCode) {
+          await outbox('delete', r.clientId);
+          helpMessage(`${data.duplicate ? 'Already recorded' : 'Recorded on the server'} as ${data.requestCode}, priority ${data.priority}. No team has been confirmed. Call 112 for rescue.`, true);
+          if (operator) operatorData();
+        } else if (res.status === 400) { // the server will never accept it, so do not keep retrying
+          await outbox('delete', r.clientId);
+          helpMessage(`NOT SENT: ${data.error || 'the server rejected it'}. Correct it and submit again, or call 112.`, false);
+        } else { helpMessage('SAVED LOCALLY — NOT SENT. The server is busy or unavailable. Call 112 if in danger.', false); break; }
+      }
+    } finally { sending = false; await showOutbox(); }
+  }
+
   $('help-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const where = pinData ? `${pinData.name} ${pinData.pincode}` : 'PIN not selected';
-    const r = await api('/api/emergencies', 'POST', { locationName: `${$('help-place').value}, ${where}`, pincode: pinData ? pinData.pincode : '',
-      caller: $('help-name').value, hazardType: $('help-type').value, peopleAffected: Number($('help-people').value),
-      locationRisk: pinData && pinData.real ? pinData.real.score : 50 });
-    text('help-result', `Recorded as ${r.requestCode}, priority ${r.priority}. Call 112 for rescue.`);
-    ev.target.reset(); if (operator) operatorData();
+    const draft = { clientId: `${Date.now()}-${Math.random().toString(36).slice(2)}`, savedAt: Date.now(),
+      locationName: `${$('help-place').value}, ${where}`.slice(0, 200), pincode: pinData ? pinData.pincode : '',
+      caller: $('help-name').value, hazardType: $('help-type').value, peopleAffected: Number($('help-people').value) };
+    try { await outbox('put', draft); } catch (e) { return helpMessage('NOT SENT and could not be saved. Call 112.', false); }
+    ev.target.reset();
+    helpMessage('Saved on this device. Sending…', false);
+    await sendOutbox();
   });
+
+  window.addEventListener('online', () => { banner(''); sendOutbox(); });
+  window.addEventListener('offline', () => banner('OFFLINE: no internet. Requests are saved on this device and NOT sent. Call 112.'));
+  if (!navigator.onLine) banner('OFFLINE: no internet. Requests are saved on this device and NOT sent. Call 112.');
+  setInterval(sendOutbox, 60000);
+  showOutbox().then(sendOutbox);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
   $('cancel-override-btn').addEventListener('click', () => show('manual-override-modal', false));
   $('confirm-override-btn').addEventListener('click', async () => {
-    await api(`/api/emergencies/${overrideId}/override`, 'POST', { newPriority: $('override-priority-select').value, newResource: $('override-resource-select').value, reason: $('override-reason-input').value || 'No reason given' });
+    const reason = $('override-reason-input').value.trim();
+    if (!reason) return alert('Give a reason for the change.');
+    await api(`/api/emergencies/${overrideId}/override`, 'POST', { newPriority: $('override-priority-select').value, newResource: $('override-resource-select').value, reason });
     show('manual-override-modal', false); operatorData();
   });
 
@@ -1869,6 +2051,42 @@ ASSETS['js/app.js'] = r'''(() => {
 })();
 '''
 
+
+ASSETS['manifest.webmanifest'] = json.dumps({
+    "name": "Secure Management - Flood Safety", "short_name": "Flood Safety", "start_url": "/",
+    "display": "standalone", "background_color": "#050811", "theme_color": "#050811",
+    "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]})
+
+ASSETS['icon.svg'] = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" '
+                      'rx="20" fill="#0369a1"/><path d="M42 20h16v22h22v16H58v22H42V58H20V42h22z" fill="#fff"/></svg>')
+
+# Offline copy: the page itself and public lookups only. Requests, logins and the portal are never cached.
+ASSETS['sw.js'] = r'''const CACHE = 'flood-safety-v1';
+const SHELL = ['/', '/css/vendor.css', '/css/styles.css', '/js/vendor.js', '/js/app.js', '/manifest.webmanifest', '/icon.svg'];
+const LOOKUPS = ['/api/pin/', '/api/pins', '/api/live', '/api/nearby-hospitals', '/api/rainmap'];
+self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
+self.addEventListener('activate', (e) => e.waitUntil(caches.keys()
+  .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  if (!SHELL.includes(url.pathname) && !LOOKUPS.some((p) => url.pathname.startsWith(p))) return;
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    try {
+      const res = await fetch(e.request);
+      if (res.ok) e.waitUntil(cache.put(e.request, res.clone()));
+      return res;
+    } catch (error) {
+      const old = await cache.match(e.request);
+      if (!old) throw error;
+      const headers = new Headers(old.headers);
+      headers.set('X-From-Cache', '1');
+      return new Response(old.body, { status: old.status, headers });
+    }
+  })());
+});
+'''
 
 ASSETS["css/vendor.css"] = gzip.decompress(base64.b64decode("""H4sIAAAAAAAC/+y9Z5frOJIo+HnmV2i6z+zUbWUmvct75r2RoSSKEuXtVJ89dCIp0YlGNPlyf/uCpAxl0tzuer37zulbdaskIBAIBAKBiEAAgv5S8dR9aHiq
 UvGDxFT9yl+gf/3XF1MVN6YaPLuirT5dvgaGWf5qid5O9Z4N2bHvS31dVJzopvEzAA1Ew1a9p+tOKv+j4h+0+0JZtA+iXypPHcd6lpy4VGRYoqY+m2JyhTX/
