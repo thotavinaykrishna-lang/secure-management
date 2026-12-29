@@ -180,7 +180,7 @@ function layout() {
   } else {
     html = box('stats','Overview') + box('my-sos','SOS requests') + box('incidents','Incident reports') + mapBox
       + `<section><h2>Create staff account</h2><form id="staff" class="grid">${select('role','Role',[['rescue','Rescue Team'],['field','Field Officer'],['admin','Administrator']])}${field('name','Name','text','required')}${field('mobile','Mobile number','tel','required pattern="[6-9][0-9]{9}"')}${field('password','Temporary password','password','required minlength="8" autocomplete="new-password"')}<div><button>Create</button></div></form></section>`
-      + box('users','Users') + box('audit','Audit log') + account;
+      + box('users','Users') + box('audit','Audit log') + box('area-alerts','🚨 Area risk alerts') + account;
   }
   $('dash').innerHTML = html; lastHtml = {}; map = null; fitted = false;
 
@@ -330,7 +330,24 @@ function render() {
     paint('users', data.users.map((u) => `<div class="card"><b>${esc(u.name)}</b> <span class="tag">${ROLE[u.role]}</span> ${esc(u.mobile)} ${u.active ? '' : '<span class="warn">Suspended</span>'}${u.id === me.id ? '' : `<div><button class="alt" data-do="active" data-id="${u.id}" data-v="${u.active ? '' : '1'}">${u.active ? 'Suspend' : 'Reactivate'}</button><button class="alt" data-do="reset" data-id="${u.id}">Reset password</button></div>`}</div>`).join(''));
     paint('audit', `<div style="max-height:300px;overflow:auto">${data.audit.map((a) => `<div class="muted">${when(a.timestamp)} • ${esc(a.role)} ${esc(a.user_email)} • ${esc(a.action)} • ${esc(a.target)} ${esc(a.new_value)}</div>`).join('')}</div>`);
   }
+  if (me.role === 'admin') areaAlerts();
   drawMap(); liveSharing();
+}
+
+let alertsAt = 0, alertsHtml = '<p class="muted">Checking…</p>';
+async function areaAlerts() {
+  if ($('area-alerts')) $('area-alerts').innerHTML = alertsHtml;
+  if (Date.now() - alertsAt < 60000) return;
+  alertsAt = Date.now();
+  try {
+    const res = await fetch('/api/alerts');
+    if (!res.ok) throw new Error();
+    const d = await res.json();
+    alertsHtml = (d.alerts.map((a) => `<div class="card"><b>${esc(a.name)}, ${esc(a.state)}</b> <span class="warn">Risk ${a.risk}%</span> ${esc(a.date)}<ul>${a.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>`).join('')
+      || `<p class="muted">${d.checked ? 'No district above ' + d.threshold + '% in the data checked.' : 'No weather data yet. This does not mean there is no risk.'}</p>`)
+      + `<p class="muted">Checked ${d.checked} of ${d.total} districts.${d.error ? ' Weather fetch failed: ' + esc(d.error) : ''}</p>`;
+  } catch (e) { alertsHtml = '<p class="warn">Could not load area alerts.</p>'; alertsAt = 0; }
+  if ($('area-alerts')) $('area-alerts').innerHTML = alertsHtml;
 }
 
 document.addEventListener('click', async (e) => {
@@ -1222,6 +1239,54 @@ def rain_percent(mm):
 rain_map_lock = threading.Lock()
 rain_map_next_try = 0
 RAIN_MAP_AGE = 6 * 3600
+rain_map_error = ""
+ALERT_RISK = 50            # a district above this risk % is reported to the administrator
+MONITOR_SECONDS = 30 * 60  # how often the server checks by itself, even with no visitors
+
+
+def current_alerts(areas):
+    """Districts above ALERT_RISK whose forecast day has not passed, highest first."""
+    today = datetime.datetime.now(IST).date().isoformat()
+    found = [a for a in areas if a.get("risk", 0) > ALERT_RISK and a.get("date", "") >= today]
+    return sorted(found, key=lambda a: -a["risk"])
+
+
+def raise_alerts(areas):
+    """Record each new alert once in the audit log and tell open operator screens."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    new = []
+    for a in current_alerts(areas):
+        band = "critical" if a["risk"] >= 80 else "high" if a["risk"] >= 60 else "watch"
+        # A district is reported again only for a new forecast day or a higher band.
+        target = "Area:%s|%s|%s|%s" % (a["state"], a["name"], a["date"], band)
+        cursor.execute("SELECT id FROM audit_logs WHERE action = ? AND target = ?", ("AREA_RISK_ALERT", target))
+        if cursor.fetchone():
+            continue
+        add_audit(cursor, {"sub": "system", "role": "SYSTEM"}, "AREA_RISK_ALERT", target,
+                  "Risk %d%%. %s" % (a["risk"], "; ".join(a["reasons"])))
+        new.append({"name": a["name"], "state": a["state"], "risk": a["risk"]})
+    conn.commit()
+    conn.close()
+    if new:
+        print("  [!] ADMIN ALERT: " + ", ".join("%s (%d%%)" % (x["name"], x["risk"]) for x in new))
+        broadcast_sse("area_alert", {"areas": new})
+
+
+def alert_report(may_fetch):
+    data = rain_map(may_fetch)
+    return {"threshold": ALERT_RISK, "alerts": current_alerts(data["areas"]), "time": data["time"],
+            "checked": len(data["areas"]), "total": data["total"], "loading": data["loading"], "error": data["error"]}
+
+
+def monitor_areas():
+    while True:
+        try:
+            rain_map(True)
+            raise_alerts(list(read_district_cache().values()))
+        except Exception:
+            traceback.print_exc()
+        time.sleep(MONITOR_SECONDS)
 
 
 def district_points():
@@ -1246,14 +1311,14 @@ def read_district_cache():
 
 def fetch_districts(points, cache, pause=12):
     """100 districts at a time, so we stay under Open-Meteo's 600 calls a minute."""
-    global rain_map_next_try
+    global rain_map_next_try, rain_map_error
     try:
         for i in range(0, len(points), 100):
             if i:
                 time.sleep(pause)
             part = points[i:i + 100]
             url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
-                   "&daily=precipitation_sum&forecast_days=3&timezone=Asia%%2FKolkata"
+                   "&daily=precipitation_sum&past_days=3&forecast_days=3&timezone=Asia%%2FKolkata"
                    "&current=weather_code,temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m"
                    % (",".join(str(x[2]) for x in part), ",".join(str(x[3]) for x in part)))
             with urllib.request.urlopen(url, timeout=20) as res:
@@ -1268,9 +1333,13 @@ def fetch_districts(points, cache, pause=12):
                 info = rain_risk({"dates": [day], "rain_mm": [mm], "fetched_at": utc_now(),
                                   "elevation_m": d.get("elevation")})
                 now = d.get("current", {})
+                past = sum(v or 0 for when, v in zip(d["daily"]["time"], d["daily"]["precipitation_sum"]) if when < today)
+                reasons = info["reasons"] + ["Rain in past 3 days: %.1f mm" % past]
+                if rain_percent(mm) > ALERT_RISK:
+                    reasons.insert(0, "Rain forecast puts the risk above the %d%% alert line" % ALERT_RISK)
                 cache[state + "|" + district] = {
                     "name": district, "state": state, "coords": [lat, lng], "risk": rain_percent(mm),
-                    "reasons": info["reasons"], "temp": now.get("temperature_2m"),
+                    "reasons": reasons, "date": day, "temp": now.get("temperature_2m"),
                     "humidity": now.get("relative_humidity_2m"), "rain": now.get("precipitation"),
                     "wind": now.get("wind_speed_10m"), "code": now.get("weather_code"), "t": time.time()}
             os.makedirs(RAIN_DIR, exist_ok=True)
@@ -1278,8 +1347,14 @@ def fetch_districts(points, cache, pause=12):
             with open(target + ".tmp", "w") as f:
                 json.dump(cache, f)
             os.replace(target + ".tmp", target)
+            rain_map_error = ""
+            try:
+                raise_alerts(list(cache.values()))
+            except Exception:
+                traceback.print_exc()
     except (OSError, ValueError, KeyError) as error:
         rain_map_next_try = time.time() + 600
+        rain_map_error = str(error)[:200]
         print("  [!] District rain map not fetched:", error)
     finally:
         rain_map_lock.release()
@@ -1289,12 +1364,16 @@ def rain_map(may_fetch):
     """Rain risk for every district. Missing or old ones are fetched in the background."""
     points = district_points()
     cache = read_district_cache()
-    todo = [p for p in points if time.time() - cache.get(p[0] + "|" + p[1], {}).get("t", 0) > RAIN_MAP_AGE]
+    todo = []
+    for p in points:
+        saved = cache.get(p[0] + "|" + p[1], {})
+        if time.time() - saved.get("t", 0) > RAIN_MAP_AGE or "date" not in saved:
+            todo.append(p)
     if may_fetch and todo and time.time() >= rain_map_next_try and rain_map_lock.acquire(blocking=False):
         threading.Thread(target=fetch_districts, args=(todo, dict(cache)), daemon=True).start()
     areas = list(cache.values())
     return {"time": max((a["t"] for a in areas), default=None), "areas": areas,
-            "total": len(points), "loading": rain_map_lock.locked()}
+            "total": len(points), "loading": rain_map_lock.locked(), "error": rain_map_error}
 
 
 def get_json(url):
@@ -1426,7 +1505,7 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             public_ok = method == "POST" and path == "/api/emergencies"
             ok = same_site and self.headers.get("Content-Type", "").startswith("application/json") and (operator or public_ok)
         else:
-            ok = operator or path not in ("/api/emergencies", "/api/audit", "/api/events")
+            ok = operator or path not in ("/api/emergencies", "/api/audit", "/api/events", "/api/alerts")
         if not ok:
             self.close_connection = True
             self.send_json(403, {"error": "Operator login required"})
@@ -1525,6 +1604,9 @@ class SecureManagementHandler(http.server.BaseHTTPRequestHandler):
             if not (6 < lat < 37.5 and 68 < lng < 97.6):
                 raise ValueError("outside India")
             return self.send_json(200, live_weather(lat, lng, may_fetch))
+
+        if path == "/api/alerts":
+            return self.send_json(200, alert_report(may_fetch))
 
         if path == "/api/rainmap":
             return self.send_json(200, rain_map(may_fetch))
@@ -1759,6 +1841,7 @@ def main():
         print("Set ADMIN_PASSWORD to create the first portal administrator.")
     print(f"Secure Management is running on http://localhost:{PORT}")
     server = ThreadedHTTPServer((HOST, PORT), SecureManagementHandler)
+    threading.Thread(target=monitor_areas, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1968,6 +2051,14 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
     <!-- --------------------------------------------------------------------- -->
     <!-- --------------------------------------------------------------------- -->
     <div id="tab-map" class="tab-pane space-y-4">
+      <div class="operator-only hidden glass-panel p-4 rounded-xl border border-red-500/40 text-xs space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-sm font-bold text-white">🚨 Administrator Area Alerts</h3>
+          <button id="notify-btn" class="px-2 py-1 rounded bg-slate-800 text-cyan-300 border border-slate-700">Enable notifications</button>
+        </div>
+        <p id="alert-note" class="text-slate-400">Checking…</p>
+        <div id="alert-list" class="space-y-2 max-h-80 overflow-auto"></div>
+      </div>
       <div class="glass-panel p-4 rounded-xl border border-slate-700">
         
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
@@ -2442,12 +2533,53 @@ ASSETS['js/app.js'] = r'''(() => {
     renderMap();
     loadRain();
     if (operator) {
-      new EventSource('/api/events').addEventListener('refresh', () => operatorData());
+      const events = new EventSource('/api/events');
+      events.addEventListener('refresh', () => operatorData());
+      events.addEventListener('area_alert', (e) => newAlert(JSON.parse(e.data).areas));
+      setInterval(areaAlerts, 5 * 60 * 1000);
       await operatorData();
     }
   }
 
-  const operatorData = () => Promise.all([emergencies(), audit()]);
+  const operatorData = () => Promise.all([emergencies(), audit(), areaAlerts()]);
+
+  let alertTimer = null;
+  async function areaAlerts() {
+    const d = await api('/api/alerts');
+    const list = $('alert-list');
+    text('alert-note', (d.alerts.length ? `${d.alerts.length} district(s) above ${d.threshold}% risk.` : d.checked ? `No district above ${d.threshold}% in the data checked.` : 'No weather data yet. This does not mean there is no risk.')
+      + ` Checked ${d.checked} of ${d.total} districts${d.time ? `, latest ${when(d.time)}` : ''}.`
+      + (d.loading ? ' Loading…' : '') + (d.error ? ` Weather fetch failed: ${d.error}` : ''));
+    list.innerHTML = d.alerts.map((a, n) => card(`<b class="text-white">${esc(a.name)}, ${esc(a.state)}</b>
+      <b style="color:${riskColor(a.risk)}">Risk ${a.risk}%</b> (${esc(a.date)})
+      <ul class="list-disc pl-4">${a.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+      <div class="text-slate-400">Checked ${esc(when(a.t))}</div>${btn(`data-alert="${n}"`, 'Show on map')}`)).join('');
+    list.querySelectorAll('[data-alert]').forEach((b) => b.addEventListener('click', () => {
+      map.flyTo(d.alerts[b.dataset.alert].coords, 9);
+      $('leaflet-map').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }));
+    clearTimeout(alertTimer);
+    if (d.loading) alertTimer = setTimeout(areaAlerts, 15000);
+  }
+
+  function newAlert(areas) {
+    const message = areas.map((a) => `${a.name} ${a.risk}%`).join(', ');
+    if (window.Notification && Notification.permission === 'granted') {
+      try { new Notification('Area risk alert', { body: message }); } catch (e) {}
+    }
+    if (siren) {
+      const c = new AudioContext(), o = c.createOscillator();
+      o.connect(c.destination); o.frequency.value = 800; o.start(); o.stop(c.currentTime + 1);
+    }
+    areaAlerts();
+    loadRain();
+    audit();
+  }
+
+  $('notify-btn').addEventListener('click', async () => {
+    if (!window.Notification) return alert('This browser does not support notifications.');
+    text('notify-btn', (await Notification.requestPermission()) === 'granted' ? 'Notifications on' : 'Notifications blocked');
+  });
 
   function renderMap() {
     if (!map) {
@@ -2509,10 +2641,11 @@ ASSETS['js/app.js'] = r'''(() => {
       m.on('popupopen', () => { openArea = key; });
       m.on('popupclose', () => { openArea = null; });
       if (key === reopen) m.openPopup();
+      if (a.risk > 50) L.circle(a.coords, { radius: 30000, color: '#ef4444', weight: 2, fillOpacity: 0.2, interactive: false }).addTo(layer);
     });
     text('rain-note', d.areas.length
       ? `${d.areas.length} of ${d.total} districts shown; ${d.areas.filter((a) => a.risk >= 40).length} at 40% or more. Green 0-39, yellow 40-59, orange 60-79, red 80-100.${d.loading ? ' Loading more…' : ''} Latest check ${when(d.time)} (Open-Meteo).`
-      : d.loading ? 'Loading district rain risk…' : 'District rain forecast is unavailable right now. This does not mean there is no risk.');
+      : d.loading ? 'Loading district rain risk…' : 'District rain forecast is unavailable right now. This does not mean there is no risk.' + (d.error ? ` (${d.error})` : ''));
     clearTimeout(rainTimer);
     if (d.loading) rainTimer = setTimeout(loadRain, 15000);
   }
