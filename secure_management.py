@@ -845,7 +845,7 @@ ASSETS['index.html'] = r'''<!DOCTYPE html>
   <!-- ========================================================================= -->
   <!-- 1. LANDING PAGE OVERLAY: DARK CITY + DISASTER 3D OPENING EXPERIENCE      -->
   <!-- ========================================================================= -->
-  <div id="landing-overlay" class="hidden fixed inset-0 z-50 flex flex-col justify-between bg-[#04060d] transition-opacity duration-700">
+  <div id="landing-overlay" class="fixed inset-0 z-50 flex flex-col justify-between bg-[#04060d] transition-opacity duration-700">
     <div class="scanline-overlay absolute inset-0"></div>
 
     <!-- Top Branding & Accessibility -->
@@ -1679,7 +1679,6 @@ ASSETS['js/app.js'] = r'''(() => {
   window.locationSelector = { openModal: openLocation };
 
   $('enter-system-btn').addEventListener('click', () => { show('landing-overlay', false); start(); });
-  setTimeout(() => $('enter-system-btn').click(), 0);  // open the home page directly
   document.querySelectorAll('.nav-tab').forEach((b) => b.addEventListener('click', () => openTab(b.dataset.tab)));
   $('open-location-btn').addEventListener('click', openLocation);
   $('cancel-location-btn').addEventListener('click', () => show('location-selector-modal', false));
